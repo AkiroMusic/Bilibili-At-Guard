@@ -1,0 +1,37 @@
+/* Per-site palette overrides (extracted from app source) */
+:root {
+  --bg-base: #FFF5F8;
+  --surface-1: #FFF9FB;
+  --surface-2: #FFE3EC;
+  --surface-contrast: #3A2430;
+  --border: #FFD0DE;
+  --text-primary: #4A2F3A;
+  --text-secondary: #8A6A78;
+  --text-tertiary: #B898A8;
+  --text-on-contrast: #FFF5F8;
+  --accent: #FB7299;
+  --accent-hover: #E85D86;
+  --accent-secondary: #00A1D6;
+  --accent-tertiary: #FFA7C4;
+  --grad-a: #FB7299;
+  --grad-b: #FF9EBB;
+  --grad-c: #8FD0E8;
+  --aurora-1: 14%;
+  --aurora-2: 9%;
+  --aurora-3: 6%;
+  --aurora-4: 4%;
+  --success: #4E8F68;
+  --error: #D45468;
+  --warning: #C08A3D;
+  --shadow-1: 0 1px 2px rgba(58, 42, 52, 0.06), 0 2px 8px rgba(58, 42, 52, 0.05);
+  --shadow-2: 0 2px 6px rgba(58, 42, 52, 0.07), 0 10px 28px rgba(58, 42, 52, 0.09);
+  --shadow-3: 0 4px 12px rgba(58, 42, 52, 0.08), 0 20px 56px rgba(58, 42, 52, 0.12);
+  --glass-bg: rgba(255, 249, 251, 0.68);
+  --glass-bg-strong: rgba(255, 249, 251, 0.88);
+  --glass-border: rgba(58, 42, 52, 0.08);
+  --liquid-bg: rgba(255, 255, 255, 0.55);
+  --liquid-border: rgba(255, 255, 255, 0.65);
+  --specular: rgba(255, 255, 255, 0.85);
+  --inner-shade: rgba(58, 42, 52, 0.08);
+  --bezel-inner-line: rgba(0, 0, 0, 0.04);
+}
