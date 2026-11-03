@@ -16,7 +16,7 @@ A Chrome/Edge (Manifest V3) extension that auto-hides comments containing @-ment
 
 ## Install
 
-**From the release zip (recommended):** download `bilibili-at-guard-v0.1.7.zip` from the [Releases](https://github.com/AkiroMusic/bilibili-at-guard/releases) page, unzip it, then:
+**From the release zip (recommended):** download `bilibili-at-guard-v0.1.7.zip` from the [Releases](https://github.com/AkiroMusic/Bilibili-At-Guard/releases) page, unzip it, then:
 
 1. Chrome: `chrome://extensions` · Edge: `edge://extensions`
 2. Enable **Developer mode**
@@ -85,7 +85,7 @@ Chrome/Edge (Manifest V3) 扩展：自动隐藏 B站视频页所有含 @提及 �
 
 ### 安装
 
-**从 release zip（推荐）：** 从 [Releases](https://github.com/AkiroMusic/bilibili-at-guard/releases) 页下载 `bilibili-at-guard-v0.1.7.zip` 并解压，然后：
+**从 release zip（推荐）：** 从 [Releases](https://github.com/AkiroMusic/Bilibili-At-Guard/releases) 页下载 `bilibili-at-guard-v0.1.7.zip` 并解压，然后：
 
 1. Chrome：`chrome://extensions` · Edge：`edge://extensions`
 2. 开启**开发者模式**
