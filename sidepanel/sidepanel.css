@@ -4,6 +4,20 @@
   --pink: #fb7299;
   --ok: #2ac864;
   --warn: #ff7f24;
+  /* Dark variables live on :root so the very first paint (before render()
+     sets body[data-theme]) is already dark instead of flashing white. The
+     light theme overrides them via body[data-theme='light'] below. */
+  --bg: #111214;
+  --line: #2e3238;
+  --ink: #e3e5e7;
+  --ink-2: #aeb4bb;
+  --ink-3: #78808a;
+  --soft: rgba(251, 114, 153, 0.14);
+  --soft-border: rgba(251, 114, 153, 0.4);
+  --btn-bg: #23262b;
+  --input-bg: #23262b;
+  --hover: rgba(251, 114, 153, 0.22);
+  --slider-off: #4a4f57;
 }
 
 body[data-theme='light'] {
@@ -18,20 +32,6 @@ body[data-theme='light'] {
   --input-bg: #ffffff;
   --hover: #ffe3ec;
   --slider-off: #ccc;
-}
-
-body[data-theme='dark'] {
-  --bg: #111214;
-  --line: #2e3238;
-  --ink: #e3e5e7;
-  --ink-2: #aeb4bb;
-  --ink-3: #78808a;
-  --soft: rgba(251, 114, 153, 0.14);
-  --soft-border: rgba(251, 114, 153, 0.4);
-  --btn-bg: #23262b;
-  --input-bg: #23262b;
-  --hover: rgba(251, 114, 153, 0.22);
-  --slider-off: #4a4f57;
 }
 
 * {

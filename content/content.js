@@ -11,12 +11,14 @@
   const SPACE_RE = /space\.bilibili\.com\/(\d+)/;
   const BV_RE = /\/video\/(BV[0-9A-Za-z]+)/;
   const AT_TEXT_RE = /[@＠]\u200b?[\w\u4e00-\u9fa5]/;
-  // Aux renderer tags that must never be treated as comment units, so unknown
-  // future renderer names can be matched generically by prefix.
-  const UNIT_TAG_DENY = /(-REPLIES-|-BOX-|-USER-INFO|-ACTION-|-RICH-TEXT|-SORT|-HEADER|-COUNT|-PAGER)/;
+  // Exact whitelist of comment-unit tags; everything else (hosts, replies
+  // containers, menus, popovers, aux renderers) must never be treated as a
+  // comment unit, so user rules can't match their empty text.
+  const UNIT_TAGS = ['BILI-COMMENT-RENDERER', 'BILI-COMMENT-REPLY-RENDERER', 'BILI-COMMENT-THREAD-RENDERER'];
   const SCAN_INTERVAL_MS = 2000;
   const SAVE_DEBOUNCE_MS = 400;
   const PROBE_TIMEOUT_MS = 500;
+  const API_TIMEOUT_MS = 20000;
   const MAX_RECORDS = 3000;
 
   const DEFAULT_SETTINGS = { enabled: true, exemptSelf: true };
@@ -28,6 +30,7 @@
     whitelist: [],
     records: {},
     stats: { ...DEFAULT_STATS },
+    recordsEpoch: 0,
     itemsByUid: new Map(),
     units: new Map(),
     sessionRestored: new Set(),
@@ -52,6 +55,10 @@
     } catch {
       return out;
     }
+    // A host passed in as root never matches inside its own shadow tree, so
+    // enter the shadow root itself first (a ShadowRoot has no .shadowRoot, so
+    // this cannot loop) before walking the light children below.
+    if (root.shadowRoot) deepCollect(root.shadowRoot, selector, out, depth + 1);
     let children;
     try {
       children = root.querySelectorAll('*');
@@ -150,6 +157,9 @@
       text: (item.message || '').slice(0, 240),
       mentions: (item.mentions || []).map((m) => m.name).filter(Boolean).slice(0, 5),
       status: 'hidden',
+      // Tagged with the records epoch so a stale copy can't be resurrected
+      // after a cleanup bumped it (see scheduleSave's merge).
+      epoch: state.recordsEpoch,
       ts: Date.now(),
     };
   }
@@ -157,21 +167,48 @@
   function pruneRecords(records) {
     const entries = Object.values(records);
     if (entries.length <= MAX_RECORDS) return;
-    const droppable = entries
-      .filter((r) => r.status !== 'hidden')
-      .sort((a, b) => a.ts - b.ts);
     let toDrop = entries.length - MAX_RECORDS;
-    for (const r of droppable) {
+    // Oldest first. Finished records give way before hidden ones, but hidden
+    // records (the panel's normal pending state) are dropped too — the cap
+    // must always bite, matching the startup cleanup's session-scoped design.
+    for (const r of entries.filter((r) => r.status !== 'hidden').sort((a, b) => a.ts - b.ts)) {
       if (toDrop-- <= 0) break;
       delete records[r.id];
+    }
+    if (toDrop > 0) {
+      for (const r of entries.filter((r) => r.status === 'hidden').sort((a, b) => a.ts - b.ts)) {
+        if (toDrop-- <= 0) break;
+        delete records[r.id];
+      }
     }
   }
 
   function scheduleSave() {
     clearTimeout(state.saveTimer);
-    state.saveTimer = setTimeout(() => {
-      pruneRecords(state.records);
-      chrome.storage.local.set({ records: state.records, stats: state.stats });
+    state.saveTimer = setTimeout(async () => {
+      // Read-merge-write: the panel and the service worker write the same
+      // keys (status changes, counter bumps, cleanups), so merge into the
+      // latest storage copy instead of writing our possibly stale one over
+      // it. Records the panel removed (bumped epoch) are not resurrected.
+      const stored = await chrome.storage.local.get(['records', 'stats', 'recordsEpoch']);
+      const merged = { ...(stored.records || {}) };
+      for (const rec of Object.values(state.records)) {
+        const kept = merged[rec.id];
+        if (kept) {
+          // Storage wins; only our own oid backfill may fill it in.
+          if (!kept.oid && rec.oid) merged[rec.id] = { ...kept, oid: rec.oid };
+        } else if (rec.epoch === (stored.recordsEpoch || 0)) {
+          merged[rec.id] = rec;
+        }
+      }
+      pruneRecords(merged);
+      state.records = merged;
+      // The panel owns deleted/blocked/reported (adopt the stored values);
+      // captured is ours alone — never let a panel write roll it back.
+      const stats = { ...DEFAULT_STATS, ...(stored.stats || {}) };
+      stats.captured = Math.max(stats.captured || 0, state.stats.captured || 0);
+      state.stats = stats;
+      await chrome.storage.local.set({ records: merged, stats });
     }, SAVE_DEBOUNCE_MS);
   }
 
@@ -230,7 +267,9 @@
       rpid: unit.getAttribute('data-id') || '',
       mid,
       uname,
-      message: (unit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+      // Shadow hosts report an empty textContent (shadow content is invisible
+      // to it), so read the shadow tree's own text for the fallback.
+      message: ((unit.shadowRoot || unit).textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400),
       mentions,
       isReply: inRepliesContainer(unit),
     };
@@ -283,8 +322,10 @@
   // filter must never fire on them. A unit is a reply when it sits inside a
   // replies container in the shadow tree, or is nested in another classic item.
   function inRepliesContainer(unit) {
-    const classic = unit.closest ? unit.closest('.reply-item') : null;
-    if (classic && classic !== unit) return true;
+    // closest() includes the element itself and units may be .reply-item —
+    // start from the parent so only real nesting counts.
+    const classic = unit.parentElement ? unit.parentElement.closest('.reply-item') : null;
+    if (classic) return true;
     let node = unit;
     for (let i = 0; i < 8; i++) {
       const root = node.getRootNode ? node.getRootNode() : null;
@@ -300,9 +341,17 @@
   // ---------- scan ----------
 
   function isUnitEl(el) {
+    if (UNIT_TAGS.includes(el.tagName || '')) return true;
+    return !!(el.classList && el.classList.contains('reply-item'));
+  }
+
+  // Units that are themselves a comment (not the wrapping thread card). Only
+  // these get rules/records applied: the card's anchor scope covers its whole
+  // subtree (replies included) and would wrongly count as root-comment
+  // mentions, while findHideTarget() already maps the renderer onto the card.
+  function isSelfComment(el) {
     const tag = el.tagName || '';
-    if (tag === 'BILI-COMMENT-RENDERER' || tag === 'BILI-COMMENT-THREAD-RENDERER') return true;
-    if (tag.indexOf('BILI-COMMENT') === 0 && !UNIT_TAG_DENY.test(tag)) return true;
+    if (tag === 'BILI-COMMENT-RENDERER' || tag === 'BILI-COMMENT-REPLY-RENDERER') return true;
     return !!(el.classList && el.classList.contains('reply-item'));
   }
 
@@ -358,6 +407,10 @@
         state.units.delete(uid);
         continue;
       }
+      // Thread cards only wrap the root comment: they are registered so their
+      // hide target stays reachable, but they are never evaluated (see
+      // isSelfComment).
+      if (!isSelfComment(entry.unit)) continue;
       let item = state.itemsByUid.get(uid);
       if (!item || !item.rpid || !item.mid) {
         const probed = item;
@@ -374,6 +427,10 @@
       }
       if (!item.rpid) missingRpid++;
       if (!item.mid) missingMid++;
+      // A unit with nothing extracted yet (data still arriving) must not be
+      // evaluated: its empty text would let empty-string-matching rules hide
+      // it and pollute the records.
+      if (!item.rpid && !item.mid && !item.message) continue;
       const id = recordIdFor(item);
       entry.recordId = id;
       const rec = state.records[id];
@@ -482,9 +539,26 @@
       state.whitelist = changes.whitelist.newValue || [];
       reevaluate();
     }
+    if (changes.recordsEpoch) {
+      // Adopted BEFORE the records branch below: any record created while
+      // handling this event must carry the new epoch, or scheduleSave's
+      // merge would drop it and the next scan would re-capture (double
+      // counting). No memory filtering here — every epoch bump writes
+      // records and recordsEpoch in the same set, so the records branch
+      // adopts the post-cleanup value wholesale, and the merge's epoch
+      // check is what keeps stale copies from resurrecting removed rows.
+      state.recordsEpoch = changes.recordsEpoch.newValue || 0;
+    }
     if (changes.records) {
       state.records = changes.records.newValue || {};
       reevaluate();
+    }
+    if (changes.stats) {
+      // The panel owns deleted/blocked/reported (adopt them); captured is
+      // ours alone — keep the larger of both instead of rolling back.
+      const next = { ...DEFAULT_STATS, ...(changes.stats.newValue || {}) };
+      next.captured = Math.max(next.captured || 0, state.stats.captured || 0);
+      state.stats = next;
     }
   }
 
@@ -555,14 +629,28 @@
       url = 'https://api.bilibili.com/x/relation/modify';
       body = { fid: String(params.mid), act: call === 'unblock' ? '6' : '5', csrf };
     }
-    const res = await fetch(url, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(body).toString(),
-    });
-    const data = await res.json().catch(() => null);
-    return data || { code: -1, message: `HTTP ${res.status}` };
+    // Bounded so sendResponse always settles even on a dead network — the
+    // panel's write op would otherwise hang forever with no feedback.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(body).toString(),
+        signal: ctrl.signal,
+      });
+      const data = await res.json().catch(() => null);
+      return data || { code: -1, message: `HTTP ${res.status}` };
+    } catch (e) {
+      return {
+        code: -1,
+        message: e && e.name === 'AbortError' ? `请求超时（${API_TIMEOUT_MS / 1000}s 无响应）` : String(e),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // ---------- watchers ----------
@@ -585,11 +673,12 @@
   }
 
   async function init() {
-    const stored = await chrome.storage.local.get(['settings', 'rules', 'whitelist', 'records', 'stats']);
+    const stored = await chrome.storage.local.get(['settings', 'rules', 'whitelist', 'records', 'stats', 'recordsEpoch']);
     state.settings = { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
     state.rules = stored.rules || [];
     state.whitelist = stored.whitelist || [];
     state.records = stored.records || {};
+    state.recordsEpoch = stored.recordsEpoch || 0;
     state.stats = { ...DEFAULT_STATS, ...(stored.stats || {}) };
     if (!stored.settings) {
       await chrome.storage.local.set({ settings: state.settings, stats: state.stats });

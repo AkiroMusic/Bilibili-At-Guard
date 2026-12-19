@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Bilibili At Guard",
-  "version": "0.1.7",
+  "version": "1.0.0",
   "description": "Hide @-mention comments on bilibili video pages and manage them from a side panel: restore, whitelist, delete (as uploader), block or report the sender.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "sidePanel", "cookies"],

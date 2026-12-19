@@ -18,6 +18,10 @@
     } catch {
       return out;
     }
+    // A host passed in as root never matches inside its own shadow tree, so
+    // enter the shadow root itself first (a ShadowRoot has no .shadowRoot, so
+    // this cannot loop) before walking the light children below.
+    if (root.shadowRoot) deepCollect(root.shadowRoot, selector, out, depth + 1);
     let children;
     try {
       children = root.querySelectorAll('*');
@@ -30,12 +34,13 @@
     return out;
   }
 
-  const UNIT_TAG_DENY = /(-REPLIES-|-BOX-|-USER-INFO|-ACTION-|-RICH-TEXT|-SORT|-HEADER|-COUNT|-PAGER)/;
+  // Exact whitelist of comment units — the renderers themselves plus the
+  // legacy .reply-item DOM. Anything else (hosts, replies containers, menus,
+  // popovers, …) must never be treated as a comment unit.
+  const UNIT_TAGS = ['BILI-COMMENT-RENDERER', 'BILI-COMMENT-REPLY-RENDERER', 'BILI-COMMENT-THREAD-RENDERER'];
 
   function isUnitEl(el) {
-    const tag = el.tagName || '';
-    if (tag === 'BILI-COMMENT-RENDERER' || tag === 'BILI-COMMENT-THREAD-RENDERER') return true;
-    if (tag.indexOf('BILI-COMMENT') === 0 && !UNIT_TAG_DENY.test(tag)) return true;
+    if (UNIT_TAGS.includes(el.tagName || '')) return true;
     return !!(el.classList && el.classList.contains('reply-item'));
   }
 
@@ -127,7 +132,9 @@
     } catch {
       // ignore
     }
-    if (!message) message = (unit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+    // Shadow hosts report an empty textContent (shadow content is invisible to
+    // it), so read the shadow tree's own text for the fallback.
+    if (!message) message = ((unit.shadowRoot || unit).textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400);
     const item = {
       uid,
       rpid,

@@ -27,7 +27,10 @@
         uname: (json.data && json.data.uname) || '',
         ts: Date.now(),
       };
-      await chrome.storage.local.set({ myInfo: info });
+      // Only the logged-in identity is worth caching: the panel reads this
+      // once on init, so a cached logged-out answer would keep saying
+      // "未登录" for hours after the user signs in.
+      if (info.isLogin) await chrome.storage.local.set({ myInfo: info });
       return info;
     } catch (e) {
       return { isLogin: false, mid: '', uname: '', error: String(e), ts: Date.now() };
@@ -100,7 +103,7 @@
   // every browser start drop status='hidden' records and keep deleted/blocked
   // history.
   async function clearStalePending() {
-    const { records } = await chrome.storage.local.get('records');
+    const { records, recordsEpoch } = await chrome.storage.local.get(['records', 'recordsEpoch']);
     if (!records) return;
     const kept = {};
     let dirty = false;
@@ -108,7 +111,12 @@
       if (rec && rec.status === 'hidden') dirty = true;
       else kept[id] = rec;
     }
-    if (dirty) await chrome.storage.local.set({ records: kept });
+    if (dirty) {
+      // Bump the epoch with the cleanup so a content script's pending save
+      // (built on the pre-cleanup copy) can't resurrect the removed records.
+      const epoch = (recordsEpoch || 0) + 1;
+      await chrome.storage.local.set({ records: kept, recordsEpoch: epoch });
+    }
   }
 
   chrome.runtime.onStartup.addListener(() => {

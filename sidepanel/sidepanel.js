@@ -16,6 +16,7 @@
     whitelist: [],
     records: {},
     stats: { captured: 0, deleted: 0, blocked: 0, reported: 0 },
+    recordsEpoch: 0,
     videoInfos: {},
     myInfo: null,
     tab: 'pending',
@@ -44,22 +45,56 @@
     }, ms);
   }
 
+  // records/stats are shared with the content scripts and the service worker:
+  // every change to them goes through applyRecordChange (read-merge-write)
+  // instead of this whole-object write, which stays for the panel-owned
+  // single-writer keys only.
   async function persist(keys) {
     const patch = {};
     if (keys.includes('settings')) patch.settings = state.settings;
     if (keys.includes('rules')) patch.rules = state.rules;
     if (keys.includes('whitelist')) patch.whitelist = state.whitelist;
-    if (keys.includes('records')) patch.records = state.records;
-    if (keys.includes('stats')) patch.stats = state.stats;
     await chrome.storage.local.set(patch);
   }
 
+  // Apply a change on a fresh read from storage: the panel's in-flight rec
+  // reference can go stale while a request runs (content scripts keep
+  // writing records/stats), so the storage copy — not the local one — is
+  // what gets mutated and written back.
+  async function applyRecordChange(id, fn, statsDelta) {
+    const stored = await chrome.storage.local.get(['records', 'stats']);
+    const records = stored.records || {};
+    const patch = {};
+    const target = records[id];
+    if (target) {
+      fn(target);
+      state.records = records;
+      patch.records = records;
+    }
+    if (statsDelta) {
+      const stats = { captured: 0, deleted: 0, blocked: 0, reported: 0, ...(stored.stats || {}) };
+      for (const [key, delta] of Object.entries(statsDelta)) stats[key] = Math.max(0, (stats[key] || 0) + delta);
+      state.stats = stats;
+      patch.stats = stats;
+    }
+    if (patch.records || patch.stats) await chrome.storage.local.set(patch);
+  }
+
   async function loadAll() {
-    const stored = await chrome.storage.local.get(['settings', 'rules', 'whitelist', 'records', 'stats', 'videoInfos']);
+    const stored = await chrome.storage.local.get([
+      'settings',
+      'rules',
+      'whitelist',
+      'records',
+      'stats',
+      'videoInfos',
+      'recordsEpoch',
+    ]);
     state.settings = { enabled: true, exemptSelf: true, theme: 'dark', reportReason: '1', ...(stored.settings || {}) };
     state.rules = stored.rules || [];
     state.whitelist = stored.whitelist || [];
     state.records = stored.records || {};
+    state.recordsEpoch = stored.recordsEpoch || 0;
     state.stats = stored.stats || state.stats;
     state.videoInfos = stored.videoInfos || {};
   }
@@ -89,6 +124,7 @@
       `<span class="stat">已举报 ${state.stats.reported || 0}</span>`;
     $('#main').innerHTML =
       state.tab === 'pending' ? renderPending() : state.tab === 'history' ? renderHistory() : renderSettings();
+    replayArmed();
   }
 
   // Typing in settings should not be clobbered by background storage writes.
@@ -228,28 +264,73 @@
 
   // ---------- actions ----------
 
+  // Second-click confirmation. The armed state lives here, keyed by card id +
+  // action (global buttons by action alone), instead of on the button DOM:
+  // render() rebuilds #main on every storage change, and a capture landing
+  // inside the 4s window would otherwise silently drop the confirmation.
+  const armed = new Map();
+
+  function armKey(btn) {
+    const card = btn.closest('.card');
+    return (card ? `${card.dataset.id}:` : '') + btn.dataset.action;
+  }
+
+  function applyArmed(btn, on, word) {
+    btn.classList.toggle('armed', on);
+    btn.textContent = on ? '确认？' : word;
+  }
+
+  function disarm(key) {
+    const st = armed.get(key);
+    if (!st) return;
+    clearTimeout(st.timer);
+    armed.delete(key);
+    if (st.btn && st.btn.isConnected) applyArmed(st.btn, false, st.word);
+  }
+
   function armConfirm(btn, word, fn) {
-    if (btn.dataset.armed) {
-      clearTimeout(Number(btn.dataset.timer));
-      delete btn.dataset.armed;
-      btn.textContent = word;
+    const key = armKey(btn);
+    if (armed.has(key)) {
+      disarm(key);
       fn();
       return;
     }
-    btn.dataset.armed = '1';
-    btn.textContent = '确认？';
-    btn.dataset.timer = String(
-      setTimeout(() => {
-        delete btn.dataset.armed;
-        btn.textContent = word;
-      }, 4000),
-    );
+    const st = { word, btn, timer: setTimeout(() => disarm(key), 4000) };
+    armed.set(key, st);
+    applyArmed(btn, true, word);
+  }
+
+  // Re-arm buttons that render() replaced while a confirmation was pending.
+  function replayArmed() {
+    if (!armed.size) return;
+    for (const btn of document.querySelectorAll('#main button[data-action]')) {
+      const st = armed.get(armKey(btn));
+      if (st) {
+        st.btn = btn;
+        applyArmed(btn, true, st.word);
+      }
+    }
+  }
+
+  // A frozen or hung tab never answers; race each message against a timeout
+  // so an operation can't hang the panel silently.
+  const SEND_TIMEOUT_MS = 10000;
+
+  function sendTab(tabId, msg) {
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ timeout: true }), SEND_TIMEOUT_MS);
+    });
+    return Promise.race([chrome.tabs.sendMessage(tabId, msg), timeout]).finally(() => clearTimeout(timer));
   }
 
   // Write calls are served by any open bilibili video page (the request goes
   // out from that page's context); the focused tab is tried first so
-  // 诊断当前标签页 stays scoped to what the user is looking at.
-  async function sendToContent(msgType, payload) {
+  // 诊断当前标签页 stays scoped to what the user is looking at. With
+  // stopOnTimeout, a timed-out tab stops the loop: its call may already be in
+  // flight and delete/report are not idempotent, so it is never re-sent to
+  // another tab.
+  async function sendToContent(msgType, payload, stopOnTimeout) {
     const match = 'https://www.bilibili.com/video/*';
     const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true, url: match });
     const all = await chrome.tabs.query({ url: match });
@@ -261,7 +342,11 @@
     });
     for (const tab of tabs) {
       try {
-        const res = await chrome.tabs.sendMessage(tab.id, { type: msgType, ...payload });
+        const res = await sendTab(tab.id, { type: msgType, ...payload });
+        if (res && res.timeout) {
+          if (stopOnTimeout) return res;
+          continue;
+        }
         if (res && res.ok !== false) return res;
       } catch {
         // tab without our content script
@@ -270,14 +355,25 @@
     return null;
   }
 
+  // The four write ops share this wrapper: timeout and "no open video tab"
+  // are surfaced here so the ops themselves only deal with the result.
+  async function sendWrite(call, params) {
+    const res = await sendToContent('BAG_API', { call, params }, true);
+    if (res && res.timeout) {
+      toast('操作超时：目标页签或网络未响应；为避免重复提交未自动重试，请确认结果后再试', 5000);
+      return null;
+    }
+    if (!res) toast('未找到打开的B站视频页，无法发起请求（请打开任意B站视频页后重试）', 5000);
+    return res;
+  }
+
   async function ensureOid(rec) {
     if (rec.oid) return rec.oid;
     if (!rec.bvid) return '';
     try {
       const info = await chrome.runtime.sendMessage({ type: 'BAG_VIEW', bvid: rec.bvid });
       if (info && info.aid) {
-        rec.oid = info.aid;
-        await persist(['records']);
+        await applyRecordChange(rec.id, (target) => (target.oid = info.aid));
         return info.aid;
       }
     } catch {
@@ -287,11 +383,18 @@
   }
 
   // Write calls are rate-limited client-side: one bilibili write per 1.6 s.
+  // Concurrent callers are serialized through one promise chain so a second
+  // confirmed action can't read the same stale gap and fire alongside.
   let lastWriteAt = 0;
-  async function writeThrottle() {
-    const gap = 1600 - (Date.now() - lastWriteAt);
-    if (gap > 0) await new Promise((r) => setTimeout(r, gap));
-    lastWriteAt = Date.now();
+  let writeChain = Promise.resolve();
+  function writeThrottle() {
+    const run = writeChain.then(() => {
+      const gap = 1600 - (Date.now() - lastWriteAt);
+      if (gap > 0) return new Promise((r) => setTimeout(r, gap)).then(() => (lastWriteAt = Date.now()));
+      lastWriteAt = Date.now();
+    });
+    writeChain = run.catch(() => {});
+    return run;
   }
 
   async function deleteComment(rec) {
@@ -301,15 +404,10 @@
       return;
     }
     await writeThrottle();
-    const res = await sendToContent('BAG_API', { call: 'del', params: { oid, rpid: rec.rpid } });
-    if (!res) {
-      toast('未找到打开的B站视频页，无法发起请求（请打开任意B站视频页后重试）', 5000);
-      return;
-    }
+    const res = await sendWrite('del', { oid, rpid: rec.rpid });
+    if (!res) return;
     if (res.code === 0) {
-      rec.status = 'deleted';
-      state.stats.deleted = (state.stats.deleted || 0) + 1;
-      await persist(['records', 'stats']);
+      await applyRecordChange(rec.id, (target) => (target.status = 'deleted'), { deleted: 1 });
       toast('已删除该评论');
     } else {
       toast(`删除失败: ${res.message || '未知错误'}`, 5000);
@@ -322,15 +420,10 @@
       return;
     }
     await writeThrottle();
-    const res = await sendToContent('BAG_API', { call: 'block', params: { mid: rec.mid } });
-    if (!res) {
-      toast('未找到打开的B站视频页，无法发起请求（请打开任意B站视频页后重试）', 5000);
-      return;
-    }
+    const res = await sendWrite('block', { mid: rec.mid });
+    if (!res) return;
     if (res.code === 0) {
-      rec.status = 'blocked';
-      state.stats.blocked = (state.stats.blocked || 0) + 1;
-      await persist(['records', 'stats']);
+      await applyRecordChange(rec.id, (target) => (target.status = 'blocked'), { blocked: 1 });
       toast(`已拉黑 @${rec.uname}`);
     } else {
       toast(`拉黑失败: ${res.message || '未知错误'}`, 5000);
@@ -343,15 +436,10 @@
       return;
     }
     await writeThrottle();
-    const res = await sendToContent('BAG_API', { call: 'unblock', params: { mid: rec.mid } });
-    if (!res) {
-      toast('未找到打开的B站视频页，无法发起请求（请打开任意B站视频页后重试）', 5000);
-      return;
-    }
+    const res = await sendWrite('unblock', { mid: rec.mid });
+    if (!res) return;
     if (res.code === 0) {
-      rec.status = 'hidden';
-      state.stats.blocked = Math.max(0, (state.stats.blocked || 0) - 1);
-      await persist(['records', 'stats']);
+      await applyRecordChange(rec.id, (target) => (target.status = 'hidden'), { blocked: -1 });
       toast(`已取消拉黑 @${rec.uname}（该评论回到待处理）`);
     } else {
       toast(`取消拉黑失败: ${res.message || '未知错误'}`, 5000);
@@ -366,21 +454,13 @@
     }
     await writeThrottle();
     const reason = state.settings.reportReason || '1';
-    const res = await sendToContent('BAG_API', { call: 'report', params: { oid, rpid: rec.rpid, reason } });
-    if (!res) {
-      toast('未找到打开的B站视频页，无法发起请求（请打开任意B站视频页后重试）', 5000);
-      return;
-    }
+    const res = await sendWrite('report', { oid, rpid: rec.rpid, reason });
+    if (!res) return;
     if (res.code === 0) {
-      rec.reported = true;
-      state.stats.reported = (state.stats.reported || 0) + 1;
-      await persist(['records', 'stats']);
-      render();
+      await applyRecordChange(rec.id, (target) => (target.reported = true), { reported: 1 });
       toast(`已举报该评论（${REPORT_REASONS[reason] || '垃圾广告'}）`);
     } else if (res.code === 12008) {
-      rec.reported = true;
-      await persist(['records']);
-      render();
+      await applyRecordChange(rec.id, (target) => (target.reported = true));
       toast('该评论之前已被举报过');
     } else {
       toast(`举报失败: ${res.message || '未知错误'}`, 5000);
@@ -444,6 +524,7 @@
   function testRules() {
     const text = $('#ruletest').value;
     const hits = [];
+    const uidNotes = [];
     if (/[@＠]\u200b?[\w\u4e00-\u9fa5]/.test(text)) hits.push('含@（默认规则）');
     for (let i = 0; i < state.rules.length; i++) {
       const rule = state.rules[i];
@@ -454,11 +535,17 @@
         } catch {
           hits.push(`规则${i + 1}（正则无效）`);
         }
+      } else if (rule.type === 'uid') {
+        // UID rules match by mid on the content side, not by comment text —
+        // a text test would only produce misleading accidental hits.
+        uidNotes.push(`规则${i + 1}：UID 规则按 mid 匹配，文本测试不适用`);
       } else if (text.includes(rule.value)) {
         hits.push(`规则${i + 1}（关键词）`);
       }
     }
-    state.testResult = text ? (hits.length ? `命中: ${hits.join('、')}` : '未命中任何规则') : '';
+    state.testResult = text
+      ? (hits.length ? `命中: ${hits.join('、')}` : '未命中任何规则') + (uidNotes.length ? `；${uidNotes.join('、')}` : '')
+      : '';
     const out = $('#test-result');
     if (out) out.textContent = state.testResult;
   }
@@ -558,18 +645,29 @@
     }
     if (action === 'cleanhist') {
       armConfirm(btn, '清理已处理记录', async () => {
-        for (const rec of Object.values(state.records)) {
-          if (rec.status !== 'hidden') delete state.records[rec.id];
+        // Re-read so records captured meanwhile survive, and bump the records
+        // epoch so content scripts holding stale copies can't write the
+        // removed rows back.
+        const stored = await chrome.storage.local.get(['records', 'recordsEpoch']);
+        const records = stored.records || {};
+        for (const rec of Object.values(records)) {
+          if (rec.status !== 'hidden') delete records[rec.id];
         }
-        await persist(['records']);
+        const epoch = (stored.recordsEpoch || 0) + 1;
+        state.records = records;
+        state.recordsEpoch = epoch;
+        await chrome.storage.local.set({ records, recordsEpoch: epoch });
         toast('已清理已处理记录');
       });
       return;
     }
     if (action === 'wipeall') {
       armConfirm(btn, '清空全部记录', async () => {
+        const stored = await chrome.storage.local.get(['records', 'recordsEpoch']);
+        const epoch = (stored.recordsEpoch || 0) + 1;
         state.records = {};
-        await persist(['records']);
+        state.recordsEpoch = epoch;
+        await chrome.storage.local.set({ records: {}, recordsEpoch: epoch });
         toast('已清空全部记录');
       });
       return;
@@ -580,11 +678,7 @@
     if (!rec) return;
     if (action === 'restore') restoreSession(rec);
     else if (action === 'wl') addWhitelist(rec);
-    else if (action === 'mark') {
-      rec.marked = !rec.marked;
-      persist(['records']);
-      render();
-    }
+    else if (action === 'mark') applyRecordChange(rec.id, (target) => (target.marked = !target.marked)).then(render);
     else if (action === 'del') armConfirm(btn, '删除', () => deleteComment(rec));
     else if (action === 'blk') armConfirm(btn, '拉黑', () => blockUser(rec));
     else if (action === 'unblk') armConfirm(btn, '取消拉黑', () => unblockUser(rec));
